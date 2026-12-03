@@ -27,6 +27,7 @@ const applyLockPatch = (locks, patch) => {
 import {
   computeSolicitud, computeStatusGral, computePago, computeAnio, nextCuota, computeAltaSeguro,
 } from '../services/seguroStatus.js';
+import { computeGescaStatus, hasDescarte, POSIBLE_DESCARTE } from '../services/gescaStatus.js';
 
 /** Latest insurance register per candidate (Listado de seguros), keyed by candidate_id */
 async function latestPolicies(candidateIds = null) {
@@ -68,6 +69,52 @@ const requireSession = (req, res) => {
 // CANDIDATES (master record)
 // ═════════════════════════════════════════════════════════════
 
+// Cita Previa rows (only what the status needs) grouped by candidate
+async function citasByCandidate(candidateIds = null) {
+  const [rows] = await pool.query(
+    `SELECT candidate_id, sub_tab, status, status_resultados FROM sort_ges_cita_previa
+      ${candidateIds ? 'WHERE candidate_id IN (?)' : ''}
+      ORDER BY created_at ASC, id ASC`,
+    candidateIds ? [candidateIds] : []
+  );
+  const by = {};
+  rows.forEach(r => { (by[r.candidate_id] = by[r.candidate_id] || []).push(r); });
+  return by;
+}
+
+// Psico Inicial → HIM 1 recomendación by candidate (for "Admisión completa")
+async function him1ByCandidate(candidateIds = null) {
+  const [rows] = await pool.query(
+    `SELECT candidate_id, recomendacion FROM sort_ges_psico_inicial
+      WHERE etapa = 'HIM 1' ${candidateIds ? 'AND candidate_id IN (?)' : ''}`,
+    candidateIds ? [candidateIds] : []
+  );
+  const by = {};
+  rows.forEach(r => { by[r.candidate_id] = r.recomendacion || ''; });
+  return by;
+}
+
+// Everything the status needs, for some candidates (or all)
+async function statusInputs(candidateIds = null) {
+  const [policies, citas, him1] = await Promise.all([
+    latestPolicies(candidateIds || undefined), citasByCandidate(candidateIds), him1ByCandidate(candidateIds),
+  ]);
+  return { policies, citas, him1 };
+}
+
+// Status General / Contra Status calculated from the data (services/gescaStatus.js)
+const withStatus = (row, inputs) => {
+  const altaSeguro = computeAltaSeguro(inputs.policies[row.id]);
+  return {
+    ...row,
+    alta_seguro: altaSeguro,
+    ...computeGescaStatus({
+      altaSeguro, citas: inputs.citas[row.id] || [], descarte: hasDescarte(row),
+      him1: inputs.him1[row.id] || '', aco: row.tiempo_metodo_aco,
+    }),
+  };
+};
+
 export const getAllCandidates = async (req, res) => {
   if (!requireSession(req, res)) return;
   try {
@@ -88,9 +135,10 @@ export const getAllCandidates = async (req, res) => {
        LEFT JOIN sort_ges_checklist ck ON ck.candidate_id = c.id
        ORDER BY c.created_at DESC`
     );
-    // Admisiones → "Alta seguro", derived from Listado de seguros (rules in services/seguroStatus.js)
-    const policies = await latestPolicies();
-    res.json(rows.map(r => ({ ...r, alta_seguro: computeAltaSeguro(policies[r.id]) })));
+    // Admisiones → "Alta seguro", derived from Listado de seguros (rules in services/seguroStatus.js);
+    // Status General / Contra Status calculated from seguro + Cita Previa (services/gescaStatus.js)
+    const inputs = await statusInputs();
+    res.json(rows.map(r => withStatus(r, inputs)));
   } catch (err) { serverError(res, err, 'getAllCandidates'); }
 };
 
@@ -114,7 +162,7 @@ export const getCandidate = async (req, res) => {
       [id]
     );
     if (!rows.length) return notFound(res, 'Candidate');
-    res.json(rows[0]);
+    res.json(withStatus(rows[0], await statusInputs([id])));
   } catch (err) { serverError(res, err, 'getCandidate'); }
 };
 
@@ -205,44 +253,37 @@ export const deleteCandidate = async (req, res) => {
   } catch (err) { serverError(res, err, 'deleteCandidate'); }
 };
 
-// Registers a status against the candidate's "Status General" / "Contra
-// Status" slots. If status_general is still empty, the status is written
-// there. If status_general is already occupied, it's written to
-// contra_status instead — this is the "second scenario" slot. Triggered
-// today only by the "Indicar posible descarte" button (status =
-// 'posible_descarte'), but written generically so future status types can
-// reuse the same two-slot logic without a new endpoint.
+// "Indicar posible descarte" (profile button). Status General / Contra Status
+// are calculated (services/gescaStatus.js); the only thing stored is the
+// descarte mark, kept in contra_status, and it is shown as the Contra Status.
+// Answers with both calculated statuses so the profile can show them.
 export const registerCandidateStatus = async (req, res) => {
   if (!requireSession(req, res)) return;
   const { id } = req.params;
   const { status } = req.body;
   const today = new Date();
 
-  if (!status) {
-    return res.status(400).json({ message: 'status is required' });
+  if (status !== POSIBLE_DESCARTE) {
+    return res.status(400).json({ message: 'Solo se puede registrar "Posible descarte"; los demás status se calculan solos' });
   }
 
   try {
     const [rows] = await pool.query(
-      'SELECT status_general, contra_status FROM sort_ges_candidates WHERE id = ?', [id]
+      `SELECT c.id, a.tiempo_metodo_aco FROM sort_ges_candidates c
+         LEFT JOIN sort_ges_alta_gesca a ON a.candidate_id = c.id WHERE c.id = ?`, [id]
     );
     if (!rows.length) return notFound(res, 'Candidate');
 
-    const { status_general, contra_status } = rows[0];
-    const targetField = status_general ? 'contra_status' : 'status_general';
-
-    await pool.query(
-      `UPDATE sort_ges_candidates SET ${targetField} = ? WHERE id = ?`,
-      [status, id]
-    );
+    await pool.query('UPDATE sort_ges_candidates SET contra_status = ? WHERE id = ?', [POSIBLE_DESCARTE, id]);
 
     await logUpdate(
       req.session.user.id, 'progestor',
-      `Registró ${targetField === 'status_general' ? 'Status General' : 'Contra Status'} (${status}) para gestante #${id}`,
+      `Registró Posible descarte (Contra Status) para gestante #${id}`,
       today, `${id}`
     );
 
-    res.json({ success: true, field: targetField, status });
+    const st = withStatus({ ...rows[0], contra_status: POSIBLE_DESCARTE }, await statusInputs([id]));
+    res.json({ success: true, status_general: st.status_general, contra_status: st.contra_status });
   } catch (err) { serverError(res, err, 'registerCandidateStatus'); }
 };
 
