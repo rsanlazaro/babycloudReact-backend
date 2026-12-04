@@ -282,6 +282,33 @@ export const ensureSchema = async (pool) => {
     if (r.affectedRows) console.log(`${tag} crio agencia FM → FF in ${r.affectedRows} register(s)`);
   });
 
+  // 19. Registers made by the Recluta guests (many per Recluta). The single
+  //     form of step 17 (guest_recluta_form) is copied over once as their first register.
+  await step('recluta_registros', async () => {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS recluta_registros (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        guest_id INT NOT NULL,
+        data JSON NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_recluta_registros_guest (guest_id)
+      )
+    `);
+    const [[{ n }]] = await pool.query('SELECT COUNT(*) AS n FROM recluta_registros');
+    if (Number(n) === 0) {
+      const [[old]] = await pool.query(
+        "SELECT COUNT(*) AS n FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'guest_recluta_form'"
+      );
+      if (Number(old.n) > 0) {
+        await pool.query(
+          `INSERT INTO recluta_registros (guest_id, data, created_at, updated_at)
+           SELECT guest_id, data, created_at, updated_at FROM guest_recluta_form`
+        );
+      }
+    }
+  });
+
   // 18. Sort_GESCA → Check list: INE and RFC documents (PDF URLs, like the other 4)
   await step('sort_ges_checklist ine/rfc', async () => {
     if (!(await columnExists(pool, 'sort_ges_checklist', 'ine_url'))) {
