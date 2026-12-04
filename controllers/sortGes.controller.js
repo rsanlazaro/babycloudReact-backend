@@ -126,7 +126,7 @@ export const getAllCandidates = async (req, res) => {
               a.metodo_aco, a.tiempo_metodo_aco, a.embarazos, a.cesareas, a.partos, a.abortos, a.hijos,
               a.esquema_ofrecido,
               ck.certificado_nacimiento_url, ck.curp_url,
-              ck.comprobante_domicilio_url, ck.poliza_seguro_url,
+              ck.comprobante_domicilio_url, ck.poliza_seguro_url, ck.ine_url, ck.rfc_url,
               ck.consentimiento_informado, ck.consentimiento_transferencia,
               ck.aviso_privacidad, ck.informacion_personal,
               ck.regular, ck.hiv, ck.gemelar, ck.full_consent
@@ -396,7 +396,7 @@ export const upsertChecklist = async (req, res) => {
   // This allows partial updates (e.g. a single PDF URL) without overwriting other fields
   const ALLOWED = [
     'certificado_nacimiento_url', 'curp_url', 'comprobante_domicilio_url',
-    'poliza_seguro_url', 'cita_entrega', 'cita_firma',
+    'poliza_seguro_url', 'ine_url', 'rfc_url', 'cita_entrega', 'cita_firma',
     'consentimiento_informado', 'consentimiento_transferencia',
     'aviso_privacidad', 'informacion_personal',
     'regular', 'hiv', 'gemelar', 'full_consent',

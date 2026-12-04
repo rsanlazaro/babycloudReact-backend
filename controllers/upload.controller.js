@@ -96,7 +96,7 @@ export const streamCandidateDoc = async (req, res) => {
   if (!candidateId) return res.status(400).json({ message: 'candidateId is required' });
   if (!docType)     return res.status(400).json({ message: 'docType is required' });
 
-  const ALLOWED = ['certificado_nacimiento', 'curp', 'comprobante_domicilio', 'poliza_seguro'];
+  const ALLOWED = ['certificado_nacimiento', 'curp', 'comprobante_domicilio', 'poliza_seguro', 'ine', 'rfc'];
   if (!ALLOWED.includes(docType)) return res.status(400).json({ message: 'Invalid docType' });
 
   try {
@@ -161,7 +161,7 @@ export const deleteCandidateDoc = async (req, res) => {
   if (!candidateId) return res.status(400).json({ message: 'candidateId is required' });
   if (!docType)     return res.status(400).json({ message: 'docType is required' });
 
-  const ALLOWED = ['certificado_nacimiento', 'curp', 'comprobante_domicilio', 'poliza_seguro'];
+  const ALLOWED = ['certificado_nacimiento', 'curp', 'comprobante_domicilio', 'poliza_seguro', 'ine', 'rfc'];
   if (!ALLOWED.includes(docType)) return res.status(400).json({ message: 'Invalid docType' });
 
   const publicId = `candidate_${candidateId}_${docType}`;
@@ -183,6 +183,8 @@ export const deleteCandidateDoc = async (req, res) => {
       curp:                   'curp_url',
       comprobante_domicilio:  'comprobante_domicilio_url',
       poliza_seguro:          'poliza_seguro_url',
+      ine:                    'ine_url',
+      rfc:                    'rfc_url',
     };
     const dbColumn = DB_COLUMN_MAP[docType];
     await pool.query(
@@ -196,7 +198,7 @@ export const deleteCandidateDoc = async (req, res) => {
     res.status(500).json({ message: 'Error deleting document' });
   }
 };
-// docType = 'certificado_nacimiento' | 'curp' | 'comprobante_domicilio' | 'poliza_seguro'
+// docType = 'certificado_nacimiento' | 'curp' | 'comprobante_domicilio' | 'poliza_seguro' | 'ine' | 'rfc'
 export const getCandidateDocUploadSignature = async (req, res) => {
   try {
     if (!req.session || !req.session.user) {
@@ -207,7 +209,7 @@ export const getCandidateDocUploadSignature = async (req, res) => {
     if (!candidateId) return res.status(400).json({ message: 'candidateId is required' });
     if (!docType)     return res.status(400).json({ message: 'docType is required' });
 
-    const allowed = ['certificado_nacimiento', 'curp', 'comprobante_domicilio', 'poliza_seguro'];
+    const allowed = ['certificado_nacimiento', 'curp', 'comprobante_domicilio', 'poliza_seguro', 'ine', 'rfc'];
     if (!allowed.includes(docType)) {
       return res.status(400).json({ message: 'Invalid docType' });
     }

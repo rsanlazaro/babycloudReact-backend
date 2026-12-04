@@ -282,6 +282,28 @@ export const ensureSchema = async (pool) => {
     if (r.affectedRows) console.log(`${tag} crio agencia FM → FF in ${r.affectedRows} register(s)`);
   });
 
+  // 18. Sort_GESCA → Check list: INE and RFC documents (PDF URLs, like the other 4)
+  await step('sort_ges_checklist ine/rfc', async () => {
+    if (!(await columnExists(pool, 'sort_ges_checklist', 'ine_url'))) {
+      await pool.query('ALTER TABLE sort_ges_checklist ADD COLUMN ine_url VARCHAR(500) NULL');
+    }
+    if (!(await columnExists(pool, 'sort_ges_checklist', 'rfc_url'))) {
+      await pool.query('ALTER TABLE sort_ges_checklist ADD COLUMN rfc_url VARCHAR(500) NULL');
+    }
+  });
+
+  // 17. Form of the Recluta guests (Baby Cloud → Inicio): one row per guest
+  await step('guest_recluta_form', async () => {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS guest_recluta_form (
+        guest_id INT NOT NULL PRIMARY KEY,
+        data JSON NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      )
+    `);
+  });
+
   // 16. activity_logs.user_id accepts NULL: actions done by an IP from Baby Cloud
   //     (Guests account, not a platform user) are logged without a user
   await step('activity_logs.user_id NULL', async () => {

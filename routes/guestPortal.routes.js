@@ -3,10 +3,14 @@
 // the guest session itself (guests don't pass the users-only auth middleware).
 import { Router } from 'express';
 import { getMe, updateMe, getDocSignature, saveDoc, streamDoc, findParejaByPasaporte } from '../controllers/guestPortal.controller.js';
+import { getRecluta, saveRecluta } from '../controllers/reclutaPortal.controller.js';
 
 const router = Router();
 
 router.get('/me', getMe);
+// Recluta guests: their form (Baby Cloud → Inicio)
+router.get('/recluta', getRecluta);
+router.put('/recluta', saveRecluta);
 router.put('/me', updateMe);
 // Linkar pareja: search another IP by passport
 router.get('/pareja', findParejaByPasaporte);
