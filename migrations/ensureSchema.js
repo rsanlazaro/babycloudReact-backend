@@ -114,7 +114,15 @@ export const ensureSchema = async (pool) => {
       ['tipo',       "VARCHAR(20) NOT NULL DEFAULT 'cita'"],   // 'cita' | 'laboratorio'
       ['resolucion', 'VARCHAR(30) NULL'],                      // alerta | alerta_incidencia | no_apta
       ['incidencia', 'VARCHAR(60) NULL'],                      // key from the incidencias catalog
-      ['no_acudio',  'LONGTEXT NULL'],                         // JSON [{ fecha_cita, remarcada }]
+      ['no_acudio',  'LONGTEXT NULL'],                         // JSON [{ fecha_cita, remarcada, confirmada }]
+      ['tipo_cita',  'VARCHAR(40) NULL'],                       // Consultas / Tratamiento previo: tratamiento_previo | revision | especialidad_medica
+      ['motivo_otro', 'VARCHAR(150) NULL'],                     // text typed when motivo is "Otro (especificar)"
+      // Tipo de cita "Tratamiento previo" (inicio/fin use inicio_tratamiento / final)
+      ['diagnostico_texto',     'TEXT NULL'],
+      ['tratamiento',           'TEXT NULL'],
+      ['recordatorio',          'VARCHAR(255) NULL'],
+      ['tratamiento_bloqueado', 'TINYINT(1) NOT NULL DEFAULT 0'],   // lock next to Diagnóstico: blocks Prepa/Transfer
+      ['asistencia',            'VARCHAR(20) NULL'],                // "No Asistió" / "Confirmar" buttons: no_asistio | asistio
     ];
     for (const [col, def] of citaCols) {
       if (!(await columnExists(pool, 'sort_ges_cita_previa', col))) {
@@ -342,6 +350,21 @@ export const ensureSchema = async (pool) => {
     if (col && col.nullable === 'NO') {
       await pool.query(`ALTER TABLE activity_logs MODIFY user_id ${col.type} NULL`);
       console.log(`${tag} activity_logs.user_id now accepts NULL (Baby Cloud actions)`);
+    }
+  });
+
+  // 20. Origin of a Sort_GESCA register: 'formulario_gesca' = created from the form
+  //     the GESCA filled herself (Baby Cloud → Recluta → Nuevo registro);
+  //     origen_ref = that register (recluta_registros.id), which keeps its candidate_id
+  await step('sort_ges_candidates origen', async () => {
+    if (!(await columnExists(pool, 'sort_ges_candidates', 'origen'))) {
+      await pool.query('ALTER TABLE sort_ges_candidates ADD COLUMN origen VARCHAR(30) NULL');
+    }
+    if (!(await columnExists(pool, 'sort_ges_candidates', 'origen_ref'))) {
+      await pool.query('ALTER TABLE sort_ges_candidates ADD COLUMN origen_ref INT NULL');
+    }
+    if (!(await columnExists(pool, 'recluta_registros', 'candidate_id'))) {
+      await pool.query('ALTER TABLE recluta_registros ADD COLUMN candidate_id INT NULL');
     }
   });
 

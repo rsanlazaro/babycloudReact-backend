@@ -72,7 +72,7 @@ const requireSession = (req, res) => {
 // Cita Previa rows (only what the status needs) grouped by candidate
 async function citasByCandidate(candidateIds = null) {
   const [rows] = await pool.query(
-    `SELECT candidate_id, sub_tab, status, status_resultados FROM sort_ges_cita_previa
+    `SELECT candidate_id, sub_tab, status, status_resultados, fecha_cita, asistencia FROM sort_ges_cita_previa
       ${candidateIds ? 'WHERE candidate_id IN (?)' : ''}
       ORDER BY created_at ASC, id ASC`,
     candidateIds ? [candidateIds] : []
@@ -115,12 +115,36 @@ const withStatus = (row, inputs) => {
   };
 };
 
+/**
+ * Status General / Contra Status of some candidates, by id — for other modules
+ * (Baby Cloud → Recluta → Mis registros). Same calculation as the Sort_GESCA list.
+ */
+export async function gescaStatusesFor(candidateIds = []) {
+  const ids = [...new Set(candidateIds.filter(Boolean))];
+  if (!ids.length) return {};
+  const [rows] = await pool.query(
+    `SELECT c.id, c.status_general, c.contra_status, a.tiempo_metodo_aco
+       FROM sort_ges_candidates c
+       LEFT JOIN sort_ges_alta_gesca a ON a.candidate_id = c.id
+      WHERE c.id IN (?)`,
+    [ids]
+  );
+  const inputs = await statusInputs(ids);
+  const out = {};
+  rows.forEach(r => {
+    const st = withStatus(r, inputs);
+    out[r.id] = { status_general: st.status_general, contra_status: st.contra_status };
+  });
+  return out;
+}
+
 export const getAllCandidates = async (req, res) => {
   if (!requireSession(req, res)) return;
   try {
     const [rows] = await pool.query(
       `SELECT c.id, c.status, c.ip_responsable, c.resp_admisiones, c.resp_att_previa, c.resp_psicologia,
               c.programa, c.vinculo, c.status_general, c.contra_status, c.foto_url, c.created_at,
+              c.origen,
               a.nombre_completo, a.curp, a.fecha_nacimiento,
               a.tipo_sangre, a.peso, a.altura, a.imc,
               a.metodo_aco, a.tiempo_metodo_aco, a.embarazos, a.cesareas, a.partos, a.abortos, a.hijos,
@@ -149,6 +173,7 @@ export const getCandidate = async (req, res) => {
     const [rows] = await pool.query(
       `SELECT c.id, c.status, c.ip_responsable, c.resp_admisiones, c.resp_att_previa, c.resp_psicologia,
               c.programa, c.vinculo, c.status_general, c.contra_status, c.foto_url, c.created_at,
+              c.origen, rr.data AS formulario, rr.created_at AS formulario_fecha, g.username AS formulario_recluta,
               a.nombre_completo, a.curp, a.fecha_nacimiento,
               a.tel_1 AS telefono, a.email,
               a.direccion, a.numero, a.postal,
@@ -158,11 +183,16 @@ export const getCandidate = async (req, res) => {
               a.esquema_ofrecido
        FROM sort_ges_candidates c
        LEFT JOIN sort_ges_alta_gesca a ON a.candidate_id = c.id
+       -- created from the form the GESCA filled herself (Baby Cloud → Recluta)
+       LEFT JOIN recluta_registros rr ON rr.id = c.origen_ref AND c.origen = 'formulario_gesca'
+       LEFT JOIN guests g ON g.id = rr.guest_id
        WHERE c.id = ?`,
       [id]
     );
     if (!rows.length) return notFound(res, 'Candidate');
-    res.json(withStatus(rows[0], await statusInputs([id])));
+    const row = rows[0];
+    if (typeof row.formulario === 'string') { try { row.formulario = JSON.parse(row.formulario); } catch { row.formulario = null; } }
+    res.json(withStatus(row, await statusInputs([id])));
   } catch (err) { serverError(res, err, 'getCandidate'); }
 };
 
@@ -1092,12 +1122,23 @@ export const getCitaPreviaList = async (req, res) => {
 };
 
 // "No acudió" history: array of { fecha_cita, remarcada } stored as JSON text
+// true / 1 / 'true' / '1' → true ('false' and '0' are false)
+const isTrue = (v) => v === true || v === 1 || v === '1' || v === 'true';
+
+// "No Asistió" / "Confirmar" (attendance) — only these two values
+const cleanAsistencia = (v) => (v === 'asistio' || v === 'no_asistio' ? v : null);
+
 const serializeNoAcudio = (v) => {
   if (!v) return null;
   const arr = Array.isArray(v) ? v : (() => { try { return JSON.parse(v); } catch { return []; } })();
   const clean = (arr || [])
     .filter(e => e && typeof e === 'object')
-    .map(e => ({ fecha_cita: e.fecha_cita || null, remarcada: e.remarcada || null }));
+    .map(e => ({
+      fecha_cita: e.fecha_cita || null,
+      remarcada: e.remarcada || null,
+      ...(e.confirmada !== undefined ? { confirmada: !!e.confirmada } : {}),   // confirmed by WhatsApp before "Reagendar"
+      ...(cleanAsistencia(e.asistencia) ? { asistencia: e.asistencia } : {}),  // attendance before "Reagendar"
+    }));
   return clean.length ? JSON.stringify(clean) : null;
 };
 
@@ -1109,7 +1150,8 @@ export const createCitaPrevia = async (req, res) => {
     sub_tab, motivo, sdg, inicio_tratamiento, final: fechaFinal, diagnostico,
     fecha_cita, dr_tratante, status, comentario_solicitud,
     entrega_resultados, reportes, status_resultados, observaciones,
-    tipo, resolucion, incidencia, no_acudio,
+    tipo, resolucion, incidencia, no_acudio, tipo_cita, motivo_otro,
+    diagnostico_texto, tratamiento, recordatorio, tratamiento_bloqueado, asistencia,
   } = req.body;
 
   if (!sub_tab) {
@@ -1122,8 +1164,9 @@ export const createCitaPrevia = async (req, res) => {
          (candidate_id, sub_tab, motivo, sdg, inicio_tratamiento, \`final\`,
           diagnostico, fecha_cita, dr_tratante, status, comentario_solicitud,
           entrega_resultados, reportes, status_resultados, observaciones,
-          tipo, resolucion, incidencia, no_acudio)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          tipo, resolucion, incidencia, no_acudio, tipo_cita, motivo_otro,
+          diagnostico_texto, tratamiento, recordatorio, tratamiento_bloqueado, asistencia)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         candidateId, sub_tab,
         motivo || null, sdg || null,
@@ -1134,6 +1177,10 @@ export const createCitaPrevia = async (req, res) => {
         reportes || null, status_resultados || null, observaciones || null,
         tipo === 'laboratorio' ? 'laboratorio' : 'cita',
         resolucion || null, incidencia || null, serializeNoAcudio(no_acudio),
+        tipo_cita || null, motivo_otro || null,
+        diagnostico_texto || null, tratamiento || null, recordatorio || null,
+        isTrue(tratamiento_bloqueado) ? 1 : 0,
+        cleanAsistencia(asistencia),
       ]
     );
     await logCreate(
@@ -1155,7 +1202,8 @@ export const updateCitaPrevia = async (req, res) => {
     sub_tab, motivo, sdg, inicio_tratamiento, final: fechaFinal, diagnostico,
     fecha_cita, dr_tratante, status, comentario_solicitud,
     entrega_resultados, reportes, status_resultados, observaciones,
-    tipo, resolucion, incidencia, no_acudio,
+    tipo, resolucion, incidencia, no_acudio, tipo_cita, motivo_otro,
+    diagnostico_texto, tratamiento, recordatorio, tratamiento_bloqueado, asistencia,
   } = req.body;
 
   try {
@@ -1165,7 +1213,10 @@ export const updateCitaPrevia = async (req, res) => {
            diagnostico = ?, fecha_cita = ?, dr_tratante = ?, status = ?,
            comentario_solicitud = ?, entrega_resultados = ?, reportes = ?,
            status_resultados = ?, observaciones = ?,
-           tipo = ?, resolucion = ?, incidencia = ?, no_acudio = ?
+           tipo = ?, resolucion = ?, incidencia = ?, no_acudio = ?,
+           tipo_cita = ?, motivo_otro = ?,
+           diagnostico_texto = ?, tratamiento = ?, recordatorio = ?, tratamiento_bloqueado = ?,
+           asistencia = ?
        WHERE id = ?`,
       [
         sub_tab || null, motivo || null, sdg || null,
@@ -1176,6 +1227,10 @@ export const updateCitaPrevia = async (req, res) => {
         reportes || null, status_resultados || null, observaciones || null,
         tipo === 'laboratorio' ? 'laboratorio' : 'cita',
         resolucion || null, incidencia || null, serializeNoAcudio(no_acudio),
+        tipo_cita || null, motivo_otro || null,
+        diagnostico_texto || null, tratamiento || null, recordatorio || null,
+        isTrue(tratamiento_bloqueado) ? 1 : 0,
+        cleanAsistencia(asistencia),
         id,
       ]
     );

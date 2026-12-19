@@ -3,16 +3,15 @@
 // the guest session itself (guests don't pass the users-only auth middleware).
 import { Router } from 'express';
 import { getMe, updateMe, getDocSignature, saveDoc, streamDoc, findParejaByPasaporte } from '../controllers/guestPortal.controller.js';
-import { listRegistros, getRegistro, createRegistro, updateRegistro } from '../controllers/reclutaPortal.controller.js';
+import { listRegistros, createRegistro } from '../controllers/reclutaPortal.controller.js';
 
 const router = Router();
 
 router.get('/me', getMe);
-// Recluta guests: their registers (Baby Cloud → Inicio → Nuevo registro / Mis registros)
+// Recluta guests: their registers (Baby Cloud → Inicio → Nuevo registro / Mis registros).
+// No editing or deleting here: only an administrator can change them (Sort_GESCA).
 router.get('/recluta/registros', listRegistros);
 router.post('/recluta/registros', createRegistro);
-router.get('/recluta/registros/:id', getRegistro);
-router.put('/recluta/registros/:id', updateRegistro);
 router.put('/me', updateMe);
 // Linkar pareja: search another IP by passport
 router.get('/pareja', findParejaByPasaporte);

@@ -27,7 +27,24 @@ export const POSIBLE_DESCARTE = 'posible_descarte';
 const SEGURO_EN_CURSO = ['enviado', 'espera_poliza', 'fecha_asignacion'];
 const SEGURO_LIBERADO = ['liberada', 'asignada'];
 
-const citaCompleta = (c) => c.status === 'completado' && c.status_resultados === 'completado';
+// A cita took place when it was confirmed by WhatsApp (status 'confirmado') and
+// its date has passed, or it has the old "Completada" (status 'completado').
+// Same rule as isCitaAtendida in frontend/src/config/citaPreviaCatalogs.js.
+const ymd = (v) => {
+  if (!v) return '';
+  if (v instanceof Date) {
+    return `${v.getFullYear()}-${String(v.getMonth() + 1).padStart(2, '0')}-${String(v.getDate()).padStart(2, '0')}`;
+  }
+  return String(v).slice(0, 10);
+};
+const citaAtendida = (c) => {
+  if (c.asistencia === 'asistio') return true;      // "Confirmar" (attendance)
+  if (c.asistencia === 'no_asistio') return false;  // "No Asistió"
+  if (c.status === 'completado') return true;
+  const fecha = ymd(c.fecha_cita);
+  return c.status === 'confirmado' && !!fecha && fecha < ymd(new Date());
+};
+const citaCompleta = (c) => citaAtendida(c) && c.status_resultados === 'completado';
 
 /**
  * Admisión is COMPLETE when the 5 items of the Admisiones table are done

@@ -90,6 +90,62 @@ export const formatEsquema = (value) => {
     : null;
 };
 
+// ── Form filled by the GESCA herself (Baby Cloud → Recluta) → Sort_GESCA ──
+const SANGRE_FORM = { 'O +': 'O+', 'A +': 'A+', 'B +': 'B+', 'AB +': 'AB+', 'A -': 'A-', 'O -': 'O-', 'B -': 'B-', 'AB -': 'AB-', 'ORH+': 'O+' };
+const ACO_FORM = { 'Píldoras': 'pastillas', 'Condón': 'preservativo', 'Implante': 'implante', 'DIU': 'otros', 'Parche': 'otros', 'OTB Ligada': 'otros', 'Otro': 'otros' };
+// "Ninguno" → 0, "3+" / "4+" → 3 / 4; Abortos "Espontáneos" / "Inducidos" → at least 1
+const cuenta = (v) => (v === 'Ninguno' || !v ? 0 : parseInt(v, 10) || 0);
+export const ORIGEN_FORMULARIO_GESCA = 'formulario_gesca';
+
+/**
+ * New Sort_GESCA register (candidate + Psico Inicial + Alta Gesca) from a register
+ * of the Recluta form, marked origen = 'formulario_gesca'. Runs on the caller's
+ * connection (inside its transaction). Fields with no place in Alta Gesca
+ * (complicaciones, disponibilidad, contacto…) stay in the register, which the
+ * GESCA profile shows (origen_ref). Returns the new candidate id.
+ */
+export const insertCandidateFromForm = async (db, data, registroId) => {
+  const candidateId = await insertCandidate(db, { status: 'iniciales', programa: '1' });
+  const peso = parseFloat(data.peso_kg);
+  const altura = parseFloat(data.estatura_cm) / 100;
+  let imc = null;
+  let imcClas = null;
+  if (peso > 0 && altura > 0) {
+    const v = peso / (altura * altura);
+    imc = v.toFixed(1);
+    imcClas = v < 18.5 ? 'Bajo peso' : v < 23 ? 'Peso normal' : v < 25 ? 'Riesgo de sobrepeso' : v < 30 ? 'Sobrepeso' : 'Obesidad';
+  }
+  const partos = cuenta(data.partos);
+  const cesareas = cuenta(data.cesareas);
+  const abortos = data.abortos && data.abortos !== 'Ninguno' ? 1 : 0;
+  const fields = buildAltaGescaFields({
+    nombre_completo: data.nombre_completo,
+    tel_1: data.celular,
+    fecha_nacimiento: data.fecha_nacimiento,
+    peso: Number.isFinite(peso) ? peso : null,
+    altura: altura > 0 ? altura.toFixed(2) : null,
+    imc,
+    imc_clasificacion: imcClas,
+    tipo_sangre: SANGRE_FORM[data.tipo_sangre] || null,
+    metodo_aco: ACO_FORM[data.metodo_anticonceptivo] || null,
+    hijos: cuenta(data.hijos),
+    partos,
+    cesareas,
+    abortos,
+    embarazos: partos + cesareas + abortos,
+  });
+  const cols = ['candidate_id', ...Object.keys(fields)];
+  await db.query(
+    `INSERT INTO sort_ges_alta_gesca (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+    [candidateId, ...Object.values(fields)]
+  );
+  await db.query(
+    'UPDATE sort_ges_candidates SET origen = ?, origen_ref = ? WHERE id = ?',
+    [ORIGEN_FORMULARIO_GESCA, registroId || null, candidateId]
+  );
+  return candidateId;
+};
+
 /**
  * Make sure a SORT_GES register exists for a payment scheme (linked by CURP).
  *  - A candidate with that CURP already exists → nothing is created.
