@@ -153,10 +153,13 @@ export const getAllCandidates = async (req, res) => {
               ck.comprobante_domicilio_url, ck.poliza_seguro_url, ck.ine_url, ck.rfc_url,
               ck.consentimiento_informado, ck.consentimiento_transferencia,
               ck.aviso_privacidad, ck.informacion_personal,
-              ck.regular, ck.hiv, ck.gemelar, ck.full_consent
+              ck.regular, ck.hiv, ck.gemelar, ck.full_consent,
+              DATE_FORMAT(br.fecha, '%Y-%m-%d') AS briefing_fecha, br.asistencia AS briefing_asistencia,
+              br.resultado AS briefing_resultado, br.reagendas AS briefing_reagendas
        FROM sort_ges_candidates c
        LEFT JOIN sort_ges_alta_gesca a ON a.candidate_id = c.id
        LEFT JOIN sort_ges_checklist ck ON ck.candidate_id = c.id
+       LEFT JOIN sort_ges_briefing br ON br.candidate_id = c.id   -- Admisiones → Briefing
        ORDER BY c.created_at DESC`
     );
     // Admisiones → "Alta seguro", derived from Listado de seguros (rules in services/seguroStatus.js);
@@ -400,6 +403,115 @@ export const upsertAltaGesca = async (req, res) => {
     );
     res.json(rows[0]);
   } catch (err) { serverError(res, err, 'upsertAltaGesca'); }
+};
+
+// ── Alta Gesca → Briefing (Plática inicial) ─────────────────
+// Every change goes through one action, checked against the current state;
+// each event is added to the history with the date and the user who did it.
+//   fecha              set Fecha Briefing (only while it has none)
+//   no_asistio         "No Asistió"   (needs a date, no attendance yet)
+//   reagendar          "Reagendar"    clears the date and the attendance
+//   concluir           "Confirmar"    the briefing took place
+//   confirmar_entrada  "Confirmar entrada" (needs the briefing concluded)
+//   descartar          "Descartar"
+// Once Confirmar entrada / Descartar is done nothing else changes.
+const BRIEFING_EVENTOS = {
+  no_asistio: 'No asistió', reagendar: 'Reagendada', concluir: 'Cita concluida',
+  confirmar_entrada: 'Entrada confirmada', descartar: 'Descartada',
+};
+const ymdLocal = (d = new Date()) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const briefingOut = (row, candidateId) => {
+  const r = row || {};
+  let historial = [];
+  try { historial = r.historial ? JSON.parse(r.historial) : []; } catch { historial = []; }
+  return {
+    candidate_id: Number(candidateId),
+    fecha: r.fecha ? (r.fecha instanceof Date ? ymdLocal(r.fecha) : String(r.fecha).slice(0, 10)) : '',
+    asistencia: r.asistencia || '',
+    resultado: r.resultado || '',
+    reagendas: Number(r.reagendas) || 0,
+    historial: Array.isArray(historial) ? historial : [],
+  };
+};
+
+export const getBriefing = async (req, res) => {
+  if (!requireSession(req, res)) return;
+  const { candidateId } = req.params;
+  try {
+    const [rows] = await pool.query('SELECT * FROM sort_ges_briefing WHERE candidate_id = ?', [candidateId]);
+    res.json(briefingOut(rows[0], candidateId));
+  } catch (err) { serverError(res, err, 'getBriefing'); }
+};
+
+export const updateBriefing = async (req, res) => {
+  if (!requireSession(req, res)) return;
+  const { candidateId } = req.params;
+  const { accion, fecha } = req.body || {};
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [rows] = await conn.query('SELECT * FROM sort_ges_briefing WHERE candidate_id = ? FOR UPDATE', [candidateId]);
+    const cur = briefingOut(rows[0], candidateId);
+    const next = { ...cur, historial: [...cur.historial] };
+    const fail = async (message) => {
+      await conn.rollback();
+      return res.status(409).json({ message, briefing: cur });
+    };
+
+    if (cur.resultado) return fail('El briefing ya está cerrado (entrada confirmada o descartada)');
+    switch (accion) {
+      case 'fecha':
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(String(fecha || ''))) return fail('Fecha inválida');
+        if (cur.fecha) return fail('El briefing ya tiene fecha: usa "Reagendar" para cambiarla');
+        next.fecha = fecha;
+        break;
+      case 'no_asistio':
+      case 'concluir':
+        if (!cur.fecha) return fail('Primero selecciona la fecha del briefing');
+        if (cur.asistencia) return fail('La asistencia ya está registrada: usa "Reagendar" para cambiarla');
+        next.asistencia = accion === 'concluir' ? 'concluida' : 'no_asistio';
+        break;
+      case 'reagendar':
+        if (!cur.fecha) return fail('El briefing no tiene fecha que reagendar');
+        next.fecha = '';
+        next.asistencia = '';
+        next.reagendas = cur.reagendas + 1;
+        break;
+      case 'confirmar_entrada':
+        if (cur.asistencia !== 'concluida') return fail('Primero confirma que el briefing se realizó');
+        next.resultado = 'entrada_confirmada';
+        break;
+      case 'descartar':
+        next.resultado = 'descartada';
+        break;
+      default:
+        return fail('Acción no válida');
+    }
+    if (BRIEFING_EVENTOS[accion]) {
+      next.historial.push({ fecha: ymdLocal(), evento: BRIEFING_EVENTOS[accion], usuario: req.session.user.username || '' });
+    }
+
+    await conn.query(
+      `INSERT INTO sort_ges_briefing (candidate_id, fecha, asistencia, resultado, reagendas, historial)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE fecha = VALUES(fecha), asistencia = VALUES(asistencia),
+         resultado = VALUES(resultado), reagendas = VALUES(reagendas), historial = VALUES(historial)`,
+      [candidateId, next.fecha || null, next.asistencia || null, next.resultado || null,
+        next.reagendas, JSON.stringify(next.historial)]
+    );
+    await conn.commit();
+    await logUpdate(
+      req.session.user.id, 'progestor',
+      `Briefing (${accion}) de gestante #${candidateId}`, new Date(), `${candidateId}`
+    );
+    res.json(next);
+  } catch (err) {
+    try { await conn.rollback(); } catch (_) {}
+    serverError(res, err, 'updateBriefing');
+  } finally {
+    conn.release();
+  }
 };
 
 // ═════════════════════════════════════════════════════════════
@@ -1027,20 +1139,25 @@ export const createSeguimiento = async (req, res) => {
   const {
     etapa, motivo, complemento, complemento2,
     programar, asistencia, informe, incidencia, historial,
+    confirmada, no_acudio, entrega_reporte, resolucion, observaciones, eventos,
   } = req.body;
+  const usuarioSesion = req.session?.user?.username || '';
 
   try {
     const [result] = await pool.query(
       `INSERT INTO sort_ges_seguimiento
          (candidate_id, etapa, motivo, complemento, complemento2,
-          programar, asistencia, informe, incidencia, historial)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          programar, asistencia, informe, incidencia, historial,
+          confirmada, no_acudio, entrega_reporte, resolucion, observaciones, eventos)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         candidateId,
         etapa || null, motivo || null, complemento || null,
         complemento2 || null, programar || null,
         asistencia || null, informe || null,
         incidencia || null, historial || null,
+        isTrue(confirmada) ? 1 : 0, serializeNoAcudio(no_acudio), entrega_reporte || null,
+        resolucion || null, observaciones || null, serializeHistorialCita(eventos, usuarioSesion),
       ]
     );
     await logCreate(
@@ -1061,19 +1178,25 @@ export const updateSeguimiento = async (req, res) => {
   const {
     etapa, motivo, complemento, complemento2,
     programar, asistencia, informe, incidencia, historial,
+    confirmada, no_acudio, entrega_reporte, resolucion, observaciones, eventos,
   } = req.body;
+  const usuarioSesion = req.session?.user?.username || '';
 
   try {
     await pool.query(
       `UPDATE sort_ges_seguimiento
        SET etapa = ?, motivo = ?, complemento = ?, complemento2 = ?,
-           programar = ?, asistencia = ?, informe = ?, incidencia = ?, historial = ?
+           programar = ?, asistencia = ?, informe = ?, incidencia = ?, historial = ?,
+           confirmada = ?, no_acudio = ?, entrega_reporte = ?, resolucion = ?, observaciones = ?, eventos = ?
        WHERE id = ?`,
       [
         etapa || null, motivo || null, complemento || null,
         complemento2 || null, programar || null,
         asistencia || null, informe || null,
-        incidencia || null, historial || null, id,
+        incidencia || null, historial || null,
+        isTrue(confirmada) ? 1 : 0, serializeNoAcudio(no_acudio), entrega_reporte || null,
+        resolucion || null, observaciones || null, serializeHistorialCita(eventos, usuarioSesion),
+        id,
       ]
     );
     await logUpdate(
@@ -1125,6 +1248,87 @@ export const getCitaPreviaList = async (req, res) => {
 // true / 1 / 'true' / '1' → true ('false' and '0' are false)
 const isTrue = (v) => v === true || v === 1 || v === '1' || v === 'true';
 
+// Positive whole number or null (Número de preparación)
+const cleanNumero = (v) => {
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) && n > 0 ? n : null;
+};
+
+// Prepa/Transfer → Transferencia of a Preparación, stored as JSON:
+// { fecha: 'YYYY-MM-DD'|'', whatsapp: bool, estado: ''|'confirmada'|'anulada',
+//   historial: [{ fecha_anterior, remarcada, whatsapp }] }
+const serializeTransferencia = (v) => {
+  if (!v) return null;
+  const o = typeof v === 'string' ? (() => { try { return JSON.parse(v); } catch { return null; } })() : v;
+  if (!o || typeof o !== 'object') return null;
+  const ymd = (x) => (/^\d{4}-\d{2}-\d{2}/.test(String(x || '')) ? String(x).slice(0, 10) : '');
+  return JSON.stringify({
+    fecha: ymd(o.fecha),
+    whatsapp: !!o.whatsapp,
+    estado: ['confirmada', 'anulada'].includes(o.estado) ? o.estado : '',
+    historial: (Array.isArray(o.historial) ? o.historial : [])
+      .filter(h => h && typeof h === 'object')
+      .map(h => ({ fecha_anterior: ymd(h.fecha_anterior), remarcada: ymd(h.remarcada), whatsapp: !!h.whatsapp })),
+  });
+};
+
+// Prepa/Transfer → Transferencia register: its 5 pruebas, stored as JSON
+// { [prueba]: { fecha, whatsapp, completada, resultado, accion, pdf_url, historial } }
+// Only known pruebas / values are kept; pdf_url only from this Cloudinary account.
+export const PRUEBAS_TRANSFER = {
+  casera:          ['positivo', 'negativo'],
+  beta:            ['positivo', 'negativo'],
+  repeticion_beta: ['confirma', 'anula'],
+  saco:            ['presente', 'ausente'],
+  latido:          ['presente', 'ausente'],
+};
+const ACCIONES_PRUEBA = ['aco', 'sin_aco', 'descarte'];
+const serializePruebas = (v) => {
+  if (!v) return null;
+  const o = typeof v === 'string' ? (() => { try { return JSON.parse(v); } catch { return null; } })() : v;
+  if (!o || typeof o !== 'object') return null;
+  const ymd = (x) => (/^\d{4}-\d{2}-\d{2}/.test(String(x || '')) ? String(x).slice(0, 10) : '');
+  const cloud = `https://res.cloudinary.com/${process.env.CLOUDINARY_CLOUD_NAME}/`;
+  const out = {};
+  Object.entries(PRUEBAS_TRANSFER).forEach(([key, resultados]) => {
+    const p = o[key];
+    if (!p || typeof p !== 'object') return;
+    out[key] = {
+      fecha: ymd(p.fecha),
+      whatsapp: !!p.whatsapp,
+      completada: !!p.completada,
+      resultado: resultados.includes(p.resultado) ? p.resultado : '',
+      accion: ACCIONES_PRUEBA.includes(p.accion) ? p.accion : '',
+      pdf_url: String(p.pdf_url || '').startsWith(cloud) ? String(p.pdf_url) : '',
+      historial: (Array.isArray(p.historial) ? p.historial : [])
+        .filter(h => h && typeof h === 'object')
+        .map(h => ({ fecha_anterior: ymd(h.fecha_anterior), remarcada: ymd(h.remarcada), whatsapp: !!h.whatsapp })),
+    };
+  });
+  return Object.keys(out).length ? JSON.stringify(out) : null;
+};
+
+// Transferencia register → videos: only URLs from this Cloudinary account
+const cleanCloudUrl = (v) => {
+  const s = String(v || '');
+  return s.startsWith(`https://res.cloudinary.com/${process.env.CLOUDINARY_CLOUD_NAME}/`) ? s : null;
+};
+
+// Events of a cita (Pre Natal): JSON [{ fecha: 'YYYY-MM-DD', evento, usuario }].
+// New entries come without a user: the session's username is filled in here.
+const serializeHistorialCita = (v, username) => {
+  if (!v) return null;
+  const arr = Array.isArray(v) ? v : (() => { try { return JSON.parse(v); } catch { return []; } })();
+  const clean = (arr || [])
+    .filter(e => e && typeof e === 'object' && e.evento)
+    .map(e => ({
+      fecha: /^\d{4}-\d{2}-\d{2}/.test(String(e.fecha || '')) ? String(e.fecha).slice(0, 10) : '',
+      evento: String(e.evento).slice(0, 120),
+      usuario: String(e.usuario || username || '').slice(0, 80),
+    }));
+  return clean.length ? JSON.stringify(clean) : null;
+};
+
 // "No Asistió" / "Confirmar" (attendance) — only these two values
 const cleanAsistencia = (v) => (v === 'asistio' || v === 'no_asistio' ? v : null);
 
@@ -1152,7 +1356,11 @@ export const createCitaPrevia = async (req, res) => {
     entrega_resultados, reportes, status_resultados, observaciones,
     tipo, resolucion, incidencia, no_acudio, tipo_cita, motivo_otro,
     diagnostico_texto, tratamiento, recordatorio, tratamiento_bloqueado, asistencia,
+    numero_preparacion, clinica, transferencia, preparacion_id, pruebas,
+    ip_asignado_id, video_presentacion_url, video_evidencia_url, especialidad, incidencia_previa,
+    semana_prenatal, nota_medica_url, reporte_cita_url, historial,
   } = req.body;
+  const usuarioSesion = req.session?.user?.username || '';
 
   if (!sub_tab) {
     return res.status(400).json({ message: 'sub_tab is required' });
@@ -1165,8 +1373,11 @@ export const createCitaPrevia = async (req, res) => {
           diagnostico, fecha_cita, dr_tratante, status, comentario_solicitud,
           entrega_resultados, reportes, status_resultados, observaciones,
           tipo, resolucion, incidencia, no_acudio, tipo_cita, motivo_otro,
-          diagnostico_texto, tratamiento, recordatorio, tratamiento_bloqueado, asistencia)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          diagnostico_texto, tratamiento, recordatorio, tratamiento_bloqueado, asistencia,
+          numero_preparacion, clinica, transferencia, preparacion_id, pruebas,
+          ip_asignado_id, video_presentacion_url, video_evidencia_url, especialidad, incidencia_previa,
+          semana_prenatal, nota_medica_url, reporte_cita_url, historial)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         candidateId, sub_tab,
         motivo || null, sdg || null,
@@ -1181,6 +1392,12 @@ export const createCitaPrevia = async (req, res) => {
         diagnostico_texto || null, tratamiento || null, recordatorio || null,
         isTrue(tratamiento_bloqueado) ? 1 : 0,
         cleanAsistencia(asistencia),
+        cleanNumero(numero_preparacion), clinica || null, serializeTransferencia(transferencia),
+        cleanNumero(preparacion_id), serializePruebas(pruebas),
+        cleanNumero(ip_asignado_id), cleanCloudUrl(video_presentacion_url), cleanCloudUrl(video_evidencia_url),
+        especialidad || null, incidencia_previa || null,
+        semana_prenatal ? String(semana_prenatal).slice(0, 20) : null,
+        cleanCloudUrl(nota_medica_url), cleanCloudUrl(reporte_cita_url), serializeHistorialCita(historial, usuarioSesion),
       ]
     );
     await logCreate(
@@ -1204,7 +1421,11 @@ export const updateCitaPrevia = async (req, res) => {
     entrega_resultados, reportes, status_resultados, observaciones,
     tipo, resolucion, incidencia, no_acudio, tipo_cita, motivo_otro,
     diagnostico_texto, tratamiento, recordatorio, tratamiento_bloqueado, asistencia,
+    numero_preparacion, clinica, transferencia, preparacion_id, pruebas,
+    ip_asignado_id, video_presentacion_url, video_evidencia_url, especialidad, incidencia_previa,
+    semana_prenatal, nota_medica_url, reporte_cita_url, historial,
   } = req.body;
+  const usuarioSesion = req.session?.user?.username || '';
 
   try {
     await pool.query(
@@ -1216,7 +1437,11 @@ export const updateCitaPrevia = async (req, res) => {
            tipo = ?, resolucion = ?, incidencia = ?, no_acudio = ?,
            tipo_cita = ?, motivo_otro = ?,
            diagnostico_texto = ?, tratamiento = ?, recordatorio = ?, tratamiento_bloqueado = ?,
-           asistencia = ?
+           asistencia = ?, numero_preparacion = ?, clinica = ?, transferencia = ?,
+           preparacion_id = ?, pruebas = ?,
+           ip_asignado_id = ?, video_presentacion_url = ?, video_evidencia_url = ?,
+           especialidad = ?, incidencia_previa = ?,
+           semana_prenatal = ?, nota_medica_url = ?, reporte_cita_url = ?, historial = ?
        WHERE id = ?`,
       [
         sub_tab || null, motivo || null, sdg || null,
@@ -1231,6 +1456,12 @@ export const updateCitaPrevia = async (req, res) => {
         diagnostico_texto || null, tratamiento || null, recordatorio || null,
         isTrue(tratamiento_bloqueado) ? 1 : 0,
         cleanAsistencia(asistencia),
+        cleanNumero(numero_preparacion), clinica || null, serializeTransferencia(transferencia),
+        cleanNumero(preparacion_id), serializePruebas(pruebas),
+        cleanNumero(ip_asignado_id), cleanCloudUrl(video_presentacion_url), cleanCloudUrl(video_evidencia_url),
+        especialidad || null, incidencia_previa || null,
+        semana_prenatal ? String(semana_prenatal).slice(0, 20) : null,
+        cleanCloudUrl(nota_medica_url), cleanCloudUrl(reporte_cita_url), serializeHistorialCita(historial, usuarioSesion),
         id,
       ]
     );
@@ -1247,6 +1478,7 @@ export const deleteCitaPrevia = async (req, res) => {
   const { id } = req.params;
   const today = new Date();
   try {
+    await pool.query('DELETE FROM sort_ges_cita_control WHERE cita_id = ?', [id]);   // its citas de control
     await pool.query('DELETE FROM sort_ges_cita_previa WHERE id = ?', [id]);
     await logDelete(
       req.session.user.id, 'progestor',
@@ -1254,6 +1486,92 @@ export const deleteCitaPrevia = async (req, res) => {
     );
     res.json({ success: true });
   } catch (err) { serverError(res, err, 'deleteCitaPrevia'); }
+};
+
+// ── Admin permission (password) ─────────────────────────────
+// POST /api/sort-ges/admin-permission { password } → { ok }
+// Checked here, not in the browser, so the password isn't shipped in the frontend.
+// Users whose role has the permission (e.g. access_97) never get asked.
+const ADMIN_PERMISSION_PASSWORD = process.env.ADMIN_PERMISSION_PASSWORD || '482657';
+export const verifyAdminPermission = async (req, res) => {
+  if (!requireSession(req, res)) return;
+  const ok = String(req.body?.password || '') === ADMIN_PERMISSION_PASSWORD;
+  if (ok) {
+    await logUpdate(req.session.user.id, 'progestor', 'Autorizó una acción con contraseña de administrador', new Date(), '');
+  }
+  res.json({ ok });
+};
+
+// ── Prepa/Transfer → Citas de control de preparación ────────
+// Up to MAX_CITAS_CONTROL per Preparación; numbered 1, 2, 3… in creation order.
+const MAX_CITAS_CONTROL = 5;
+// Reagendas allowed in total among all the citas de control of one preparación
+const MAX_REAGENDAS_CONTROL = 3;
+const historyLength = (v) => { const s = serializeNoAcudio(v); return s ? JSON.parse(s).length : 0; };
+const CITA_CONTROL_SELECT = `SELECT id, candidate_id, cita_id, numero, observaciones,
+    DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, status, asistencia, no_acudio, created_at
+  FROM sort_ges_cita_control`;
+
+export const getCitasControl = async (req, res) => {
+  if (!requireSession(req, res)) return;
+  const { candidateId } = req.params;
+  try {
+    const [rows] = await pool.query(`${CITA_CONTROL_SELECT} WHERE candidate_id = ? ORDER BY cita_id, numero, id`, [candidateId]);
+    res.json(rows);
+  } catch (err) { serverError(res, err, 'getCitasControl'); }
+};
+
+export const createCitaControl = async (req, res) => {
+  if (!requireSession(req, res)) return;
+  const { candidateId } = req.params;
+  const citaId = parseInt(req.body?.cita_id, 10);
+  if (!citaId) return res.status(400).json({ message: 'cita_id is required' });
+  try {
+    const [[cita]] = await pool.query(
+      'SELECT id FROM sort_ges_cita_previa WHERE id = ? AND candidate_id = ?', [citaId, candidateId]);
+    if (!cita) return notFound(res, 'Cita');
+    const [[{ n, maxNum }]] = await pool.query(
+      'SELECT COUNT(*) AS n, COALESCE(MAX(numero), 0) AS maxNum FROM sort_ges_cita_control WHERE cita_id = ?', [citaId]);
+    if (n >= MAX_CITAS_CONTROL) {
+      return res.status(409).json({ message: `Máximo ${MAX_CITAS_CONTROL} citas de control por preparación` });
+    }
+    const [result] = await pool.query(
+      'INSERT INTO sort_ges_cita_control (candidate_id, cita_id, numero) VALUES (?, ?, ?)',
+      [candidateId, citaId, Number(maxNum) + 1]);
+    await logCreate(req.session.user.id, 'progestor',
+      `Creó Cita de control (preparación #${citaId}) para gestante #${candidateId}`, new Date(), `${result.insertId}`);
+    const [rows] = await pool.query(`${CITA_CONTROL_SELECT} WHERE id = ?`, [result.insertId]);
+    res.status(201).json(rows[0]);
+  } catch (err) { serverError(res, err, 'createCitaControl'); }
+};
+
+export const updateCitaControl = async (req, res) => {
+  if (!requireSession(req, res)) return;
+  const { candidateId, id } = req.params;
+  const { observaciones, fecha, status, asistencia, no_acudio } = req.body || {};
+  try {
+    // Reject a new reagenda past the shared limit of the preparación
+    const [[current]] = await pool.query(
+      'SELECT cita_id, no_acudio FROM sort_ges_cita_control WHERE id = ? AND candidate_id = ?', [id, candidateId]);
+    if (!current) return notFound(res, 'Cita de control');
+    const nuevo = historyLength(no_acudio);
+    if (nuevo > historyLength(current.no_acudio)) {
+      const [otros] = await pool.query(
+        'SELECT no_acudio FROM sort_ges_cita_control WHERE cita_id = ? AND id <> ?', [current.cita_id, id]);
+      const total = otros.reduce((n, r) => n + historyLength(r.no_acudio), 0) + nuevo;
+      if (total > MAX_REAGENDAS_CONTROL) {
+        return res.status(409).json({ message: `Las citas de control solo se pueden reagendar ${MAX_REAGENDAS_CONTROL} veces en total` });
+      }
+    }
+    await pool.query(
+      `UPDATE sort_ges_cita_control
+          SET observaciones = ?, fecha = ?, status = ?, asistencia = ?, no_acudio = ?
+        WHERE id = ? AND candidate_id = ?`,
+      [observaciones || null, fecha || null, status === 'confirmado' ? 'confirmado' : null,
+        asistencia === 'asistio' ? 'asistio' : null, serializeNoAcudio(no_acudio), id, candidateId]);
+    await logUpdate(req.session.user.id, 'progestor', `Actualizó Cita de control #${id}`, new Date(), `${id}`);
+    res.json({ success: true });
+  } catch (err) { serverError(res, err, 'updateCitaControl'); }
 };
 
 // ─────────────────────────────────────────────────────────────

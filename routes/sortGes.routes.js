@@ -3,7 +3,7 @@ import { Router } from 'express';
 import {
   getAllCandidates, getCandidate, createCandidate, updateCandidate, deleteCandidate,
   updateCandidateFoto, registerCandidateStatus,
-  getAltaGesca, upsertAltaGesca,
+  getAltaGesca, upsertAltaGesca, getBriefing, updateBriefing, verifyAdminPermission,
   getChecklist, upsertChecklist,
   getSeguroVidaList, createSeguroVida, updateSeguroVida, deleteSeguroVida,
   upsertSeguroVidaPago, deleteSeguroVidaPago,
@@ -12,6 +12,7 @@ import {
   getPsicoInicial, updatePsicoInicialRow,
   getSeguimientoList, createSeguimiento, updateSeguimiento, deleteSeguimiento,
   getCitaPreviaList, createCitaPrevia, updateCitaPrevia, deleteCitaPrevia,
+  getCitasControl, createCitaControl, updateCitaControl,
   createPaymentScheme,
   getAllSeguros,
   sendSeguroSolicitud,
@@ -23,6 +24,7 @@ const router = Router();
 router.get('/',           getAllCandidates);
 router.get('/seguros',    getAllSeguros);   // Listado de seguros — must be before '/:id'
 router.post('/',          createCandidate);
+router.post('/admin-permission', verifyAdminPermission); // admin password for restricted actions (e.g. Preparación 5+)
 router.get('/:id',        getCandidate);
 router.put('/:id/foto',   updateCandidateFoto);
 router.put('/:id/status', registerCandidateStatus);
@@ -34,6 +36,8 @@ router.get('/:candidateId/alta-gesca', getAltaGesca);
 router.post('/:candidateId/payment-scheme', createPaymentScheme); // link with Listado de pagos (by CURP)
 router.post('/:candidateId/seguro-solicitud', sendSeguroSolicitud); // Admisiones → Listado de seguros
 router.put('/:candidateId/alta-gesca', upsertAltaGesca);
+router.get('/:candidateId/briefing',   getBriefing);     // Alta Gesca → Briefing (Plática inicial)
+router.put('/:candidateId/briefing',   updateBriefing);
 
 // ── Tab 2: Checklist ─────────────────────────────────────────
 router.get('/:candidateId/checklist', getChecklist);
@@ -67,5 +71,9 @@ router.get('/:candidateId/cita-previa', getCitaPreviaList);
 router.post('/:candidateId/cita-previa', createCitaPrevia);
 router.put('/:candidateId/cita-previa/:id', updateCitaPrevia);
 router.delete('/:candidateId/cita-previa/:id', deleteCitaPrevia);
+// Prepa/Transfer → Citas de control de cada preparación
+router.get('/:candidateId/citas-control', getCitasControl);
+router.post('/:candidateId/citas-control', createCitaControl);
+router.put('/:candidateId/citas-control/:id', updateCitaControl);
 
 export default router;

@@ -14,6 +14,8 @@ import {
   saveIpDoc,
   streamIpDoc,
   deleteIpDoc,
+  getTransferPruebaSignature, getTransferVideoSignature, getCitaDocSignature, streamCitaDoc,
+  streamTransferPruebaDoc,
 } from '../controllers/upload.controller.js';
 import authMiddleware from '../middleware/auth.js';
 
@@ -37,5 +39,12 @@ router.get('/ip-doc-signature',               authMiddleware, getIpDocSignature)
 router.put('/ip-doc',                         authMiddleware, saveIpDoc);
 router.get('/ip-doc-stream',                  authMiddleware, streamIpDoc);
 router.delete('/ip-doc',                      authMiddleware, deleteIpDoc);
+
+// Sort_GESCA → Prepa/Transfer → Transferencia: result PDF of each prueba
+router.get('/transfer-prueba-signature',      authMiddleware, getTransferPruebaSignature);
+router.get('/transfer-prueba-stream',         authMiddleware, streamTransferPruebaDoc);
+router.get('/transfer-video-signature',       authMiddleware, getTransferVideoSignature);
+router.get('/cita-doc-signature',             authMiddleware, getCitaDocSignature);   // Pre Natal: Nota Médica / Reporte Cita
+router.get('/cita-doc-stream',                authMiddleware, streamCitaDoc);
 
 export default router;

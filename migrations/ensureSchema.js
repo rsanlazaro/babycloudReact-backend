@@ -123,6 +123,23 @@ export const ensureSchema = async (pool) => {
       ['recordatorio',          'VARCHAR(255) NULL'],
       ['tratamiento_bloqueado', 'TINYINT(1) NOT NULL DEFAULT 0'],   // lock next to Diagnóstico: blocks Prepa/Transfer
       ['asistencia',            'VARCHAR(20) NULL'],                // "No Asistió" / "Confirmar" buttons: no_asistio | asistio
+      // Prepa/Transfer → each "Preparación" register
+      ['numero_preparacion',    'INT NULL'],                        // auto (1, 2, 3…) but editable
+      ['clinica',               'VARCHAR(150) NULL'],               // listed clinic or the "Otro (Especificar)" text
+      ['transferencia',         'LONGTEXT NULL'],                   // JSON { fecha, whatsapp, estado, historial }
+      // Prepa/Transfer → "Transferencia" register (tipo_cita 'transferencia'), opened by "Confirmar Transfer"
+      ['preparacion_id',        'INT NULL'],                        // the Preparación (sort_ges_cita_previa.id) it comes from
+      ['pruebas',               'LONGTEXT NULL'],                   // JSON { casera, beta, repeticion_beta, saco, latido }
+      ['ip_asignado_id',        'INT NULL'],                        // IP (sort_ip_candidates.id) the GES is linked to
+      // Pre Natal → "Abrir Cita Previa"
+      ['especialidad',          'VARCHAR(100) NULL'],               // Especialidad (per Motivo); Otro text in motivo_otro
+      ['incidencia_previa',     'TEXT NULL'],                       // Incidencia previa (free text)
+      ['semana_prenatal',       'VARCHAR(20) NULL'],                // Pre Natal Tipo de cita: calendar key (lab1, sdg10…) or an off-calendar week number
+      ['nota_medica_url',       'TEXT NULL'],                       // Pre Natal: Nota Médica PDF (Cloudinary)
+      ['reporte_cita_url',      'TEXT NULL'],                       // Pre Natal: Reporte Cita PDF (Cloudinary)
+      ['historial',             'LONGTEXT NULL'],                   // JSON [{ fecha, evento, usuario }] — events of the cita
+      ['video_presentacion_url','TEXT NULL'],                       // Cloudinary video: Video de presentación
+      ['video_evidencia_url',   'TEXT NULL'],                       // Cloudinary video: Video Evidencia Transferencia
     ];
     for (const [col, def] of citaCols) {
       if (!(await columnExists(pool, 'sort_ges_cita_previa', col))) {
@@ -365,6 +382,58 @@ export const ensureSchema = async (pool) => {
     }
     if (!(await columnExists(pool, 'recluta_registros', 'candidate_id'))) {
       await pool.query('ALTER TABLE recluta_registros ADD COLUMN candidate_id INT NULL');
+    }
+  });
+
+  // 22. Sort_GESCA → Cita previa → Prepa/Transfer: "Citas de control" of each
+  //     Preparación (cita_id = sort_ges_cita_previa.id), up to 10 per preparación.
+  await step('sort_ges_cita_control', async () => {
+    await pool.query(`CREATE TABLE IF NOT EXISTS sort_ges_cita_control (
+      id            INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      candidate_id  INT NOT NULL,
+      cita_id       INT NOT NULL,
+      numero        INT NOT NULL,
+      observaciones TEXT NULL,
+      fecha         DATE NULL,
+      status        VARCHAR(20) NULL,      -- 'confirmado' = Confirmar WhatsApp
+      asistencia    VARCHAR(20) NULL,      -- 'asistio' = Completada
+      no_acudio     LONGTEXT NULL,         -- reagenda history (same shape as the citas)
+      created_at    TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_cita_control_cita (cita_id),
+      INDEX idx_cita_control_candidate (candidate_id)
+    )`);
+  });
+
+  // 21. Sort_GESCA → Alta Gesca → Briefing (Plática inicial): one row per candidate.
+  //     historial = JSON [{ fecha: 'YYYY-MM-DD', evento, usuario }]
+  await step('sort_ges_briefing', async () => {
+    await pool.query(`CREATE TABLE IF NOT EXISTS sort_ges_briefing (
+      candidate_id INT NOT NULL PRIMARY KEY,
+      fecha        DATE NULL,                 -- Fecha Briefing
+      asistencia   VARCHAR(20) NULL,          -- no_asistio | concluida
+      resultado    VARCHAR(30) NULL,          -- entrada_confirmada | descartada
+      reagendas    INT NOT NULL DEFAULT 0,
+      historial    LONGTEXT NULL,
+      updated_at   TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    )`);
+  });
+
+  // 22. Sort_GESCA → Psico Social → Seguimiento psicológico: cita flow (like Pre Natal).
+  //     programar = Fecha de cita; asistencia 'asistio' = Cita concluida.
+  await step('sort_ges_seguimiento cita', async () => {
+    const segCols = [
+      ['confirmada',      'TINYINT(1) NOT NULL DEFAULT 0'],   // Confirmar WhatsApp
+      ['no_acudio',       'LONGTEXT NULL'],                   // reagendas: JSON [{ fecha_cita, remarcada, confirmada }]
+      ['entrega_reporte', 'DATE NULL'],
+      ['resolucion',      'VARCHAR(40) NULL'],                // same options as Pre Natal
+      ['observaciones',   'TEXT NULL'],
+      ['eventos',         'LONGTEXT NULL'],                   // JSON [{ fecha, evento, usuario }]
+    ];
+    for (const [col, def] of segCols) {
+      if (!(await columnExists(pool, 'sort_ges_seguimiento', col))) {
+        await pool.query(`ALTER TABLE sort_ges_seguimiento ADD COLUMN ${col} ${def}`);
+        console.log(`${tag} added column sort_ges_seguimiento.${col}`);
+      }
     }
   });
 

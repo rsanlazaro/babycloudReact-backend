@@ -472,3 +472,152 @@ export const deleteIpDoc = async (req, res) => {
     res.status(500).json({ message: 'Error al eliminar el documento' });
   }
 };
+
+// ─────────────────────────────────────────────────────────────
+// Sort_GESCA → Cita previa → Prepa/Transfer → Transferencia:
+// result PDF of each prueba (casera, beta, repeticion_beta, saco, latido).
+// The URL is saved by the frontend inside the cita's `pruebas` JSON.
+// ─────────────────────────────────────────────────────────────
+const PRUEBA_KEYS = ['casera', 'beta', 'repeticion_beta', 'saco', 'latido'];
+const transferPruebaPublicId = (candidateId, citaId, prueba) => `gesca_${candidateId}_transfer_${citaId}_${prueba}`;
+const findTransferCita = async (citaId) => {
+  const [[row]] = await pool.query(
+    "SELECT id, candidate_id, pruebas FROM sort_ges_cita_previa WHERE id = ? AND tipo_cita = 'transferencia'", [citaId]);
+  return row || null;
+};
+const parseTransferPruebaQuery = (q) => {
+  const citaId = parseInt(q?.citaId, 10);
+  const prueba = String(q?.prueba || '');
+  return citaId > 0 && PRUEBA_KEYS.includes(prueba) ? { citaId, prueba } : null;
+};
+
+// GET /api/upload/transfer-prueba-signature?citaId&prueba
+export const getTransferPruebaSignature = async (req, res) => {
+  if (!req.session?.user) return res.status(401).json({ message: 'Not authenticated' });
+  const q = parseTransferPruebaQuery(req.query);
+  if (!q) return res.status(400).json({ message: 'citaId y prueba son obligatorios' });
+  try {
+    const cita = await findTransferCita(q.citaId);
+    if (!cita) return res.status(404).json({ message: 'Transferencia no encontrada' });
+    const timestamp = Math.round(Date.now() / 1000);
+    const folder    = `sort-ges-candidates/${cita.candidate_id}/transferencias`;
+    const publicId  = transferPruebaPublicId(cita.candidate_id, q.citaId, q.prueba);
+    const signature = cloudinary.utils.api_sign_request(
+      { timestamp, public_id: publicId, asset_folder: folder, overwrite: true },
+      process.env.CLOUDINARY_API_SECRET
+    );
+    res.json({
+      timestamp, signature, publicId, assetFolder: folder,
+      cloudName: process.env.CLOUDINARY_CLOUD_NAME, apiKey: process.env.CLOUDINARY_API_KEY,
+    });
+  } catch (err) {
+    console.error('TRANSFER PRUEBA SIGNATURE ERROR:', err);
+    res.status(500).json({ message: 'Signature generation failed' });
+  }
+};
+
+// ─────────────────────────────────────────────────────────────
+// Sort_GESCA → Cita previa → Pre Natal: Nota Médica / Reporte Cita PDFs of a cita.
+// The URL is saved by the frontend in the cita's nota_medica_url / reporte_cita_url.
+// ─────────────────────────────────────────────────────────────
+const CITA_DOCS = { nota_medica: 'nota_medica_url', reporte_cita: 'reporte_cita_url' };
+const citaDocPublicId = (candidateId, citaId, doc) => `gesca_${candidateId}_cita_${citaId}_${doc}`;
+const parseCitaDocQuery = (q) => {
+  const citaId = parseInt(q?.citaId, 10);
+  const doc = String(q?.doc || '');
+  return citaId > 0 && CITA_DOCS[doc] ? { citaId, doc } : null;
+};
+const findCita = async (citaId) => {
+  const [[row]] = await pool.query(
+    'SELECT id, candidate_id, nota_medica_url, reporte_cita_url FROM sort_ges_cita_previa WHERE id = ?', [citaId]);
+  return row || null;
+};
+
+// GET /api/upload/cita-doc-signature?citaId&doc=nota_medica|reporte_cita
+export const getCitaDocSignature = async (req, res) => {
+  if (!req.session?.user) return res.status(401).json({ message: 'Not authenticated' });
+  const q = parseCitaDocQuery(req.query);
+  if (!q) return res.status(400).json({ message: 'citaId y doc son obligatorios' });
+  try {
+    const cita = await findCita(q.citaId);
+    if (!cita) return res.status(404).json({ message: 'Cita no encontrada' });
+    const timestamp = Math.round(Date.now() / 1000);
+    const folder    = `sort-ges-candidates/${cita.candidate_id}/citas`;
+    const publicId  = citaDocPublicId(cita.candidate_id, q.citaId, q.doc);
+    const signature = cloudinary.utils.api_sign_request(
+      { timestamp, public_id: publicId, asset_folder: folder, overwrite: true },
+      process.env.CLOUDINARY_API_SECRET
+    );
+    res.json({
+      timestamp, signature, publicId, assetFolder: folder,
+      cloudName: process.env.CLOUDINARY_CLOUD_NAME, apiKey: process.env.CLOUDINARY_API_KEY,
+    });
+  } catch (err) {
+    console.error('CITA DOC SIGNATURE ERROR:', err);
+    res.status(500).json({ message: 'Signature generation failed' });
+  }
+};
+
+// GET /api/upload/cita-doc-stream?citaId&doc — opens the PDF
+export const streamCitaDoc = async (req, res) => {
+  if (!req.session?.user) return res.status(401).json({ message: 'Not authenticated' });
+  const q = parseCitaDocQuery(req.query);
+  if (!q) return res.status(400).json({ message: 'citaId y doc son obligatorios' });
+  try {
+    const cita = await findCita(q.citaId);
+    const url = cita?.[CITA_DOCS[q.doc]];
+    if (!url) return res.status(404).json({ message: 'Esta cita no tiene ese PDF' });
+    await pipeStoredPdf(res, url, citaDocPublicId(cita.candidate_id, q.citaId, q.doc));
+  } catch (err) {
+    console.error('STREAM CITA DOC ERROR:', err);
+    if (!res.headersSent) res.status(500).json({ message: 'Error al abrir el PDF' });
+  }
+};
+
+// GET /api/upload/transfer-video-signature?citaId&video=presentacion|evidencia
+// Signed Cloudinary *video* upload for the Transferencia register's two videos.
+const TRANSFER_VIDEOS = ['presentacion', 'evidencia'];
+export const getTransferVideoSignature = async (req, res) => {
+  if (!req.session?.user) return res.status(401).json({ message: 'Not authenticated' });
+  const citaId = parseInt(req.query?.citaId, 10);
+  const video = String(req.query?.video || '');
+  if (!(citaId > 0) || !TRANSFER_VIDEOS.includes(video)) {
+    return res.status(400).json({ message: 'citaId y video son obligatorios' });
+  }
+  try {
+    const cita = await findTransferCita(citaId);
+    if (!cita) return res.status(404).json({ message: 'Transferencia no encontrada' });
+    const timestamp = Math.round(Date.now() / 1000);
+    const folder    = `sort-ges-candidates/${cita.candidate_id}/transferencias`;
+    const publicId  = `gesca_${cita.candidate_id}_transfer_${citaId}_video_${video}`;
+    const signature = cloudinary.utils.api_sign_request(
+      { timestamp, public_id: publicId, asset_folder: folder, overwrite: true },
+      process.env.CLOUDINARY_API_SECRET
+    );
+    res.json({
+      timestamp, signature, publicId, assetFolder: folder,
+      cloudName: process.env.CLOUDINARY_CLOUD_NAME, apiKey: process.env.CLOUDINARY_API_KEY,
+    });
+  } catch (err) {
+    console.error('TRANSFER VIDEO SIGNATURE ERROR:', err);
+    res.status(500).json({ message: 'Signature generation failed' });
+  }
+};
+
+// GET /api/upload/transfer-prueba-stream?citaId&prueba — opens the PDF
+export const streamTransferPruebaDoc = async (req, res) => {
+  if (!req.session?.user) return res.status(401).json({ message: 'Not authenticated' });
+  const q = parseTransferPruebaQuery(req.query);
+  if (!q) return res.status(400).json({ message: 'citaId y prueba son obligatorios' });
+  try {
+    const cita = await findTransferCita(q.citaId);
+    let pruebas = {};
+    try { pruebas = cita?.pruebas ? JSON.parse(cita.pruebas) : {}; } catch { pruebas = {}; }
+    const url = pruebas?.[q.prueba]?.pdf_url;
+    if (!url) return res.status(404).json({ message: 'Esta prueba no tiene PDF' });
+    await pipeStoredPdf(res, url, transferPruebaPublicId(cita.candidate_id, q.citaId, q.prueba));
+  } catch (err) {
+    console.error('STREAM TRANSFER PRUEBA ERROR:', err);
+    if (!res.headersSent) res.status(500).json({ message: 'Error al abrir el PDF' });
+  }
+};
